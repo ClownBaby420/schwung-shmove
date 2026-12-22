@@ -1,0 +1,83 @@
+{
+ "title": "SHMOVE",
+ "children": [
+  {
+   "title": "Overview",
+   "lines": [
+    "Play a pad: Move",
+    "plays it, and it goes",
+    "to the next step of",
+    "Move's own sequencer.",
+    "No step button",
+    "needed.",
+    "",
+    "Everything else on",
+    "Move works as usual."
+   ]
+  },
+  {
+   "title": "Playing",
+   "lines": [
+    "Pads: write + step on",
+    "Pads together: chord",
+    "Right: skip a step",
+    "Right with pads held:",
+    " longer note",
+    "Left: one step back",
+    "",
+    "After 16 steps it is",
+    "full. Pads still play."
+   ]
+  },
+  {
+   "title": "Changing steps",
+   "lines": [
+    "Tap a step to remove",
+    "it. The next pad goes",
+    "there.",
+    "",
+    "Left, then a pad:",
+    " replaces the step",
+    "Delete: clears the",
+    " clip, back to step 1"
+   ]
+  },
+  {
+   "title": "Tracks",
+   "lines": [
+    "Press a Track button",
+    "as usual. Each track",
+    "goes on where you",
+    "left it.",
+    "",
+    "Works on tracks 1-4."
+   ]
+  },
+  {
+   "title": "Shift and Back",
+   "lines": [
+    "Hold Shift to see",
+    "Move's own screen.",
+    "Back turns SHMOVE",
+    "off."
+   ]
+  },
+  {
+   "title": "Good to know",
+   "lines": [
+    "Open it with Move",
+    "stopped. Tracks with",
+    "no clip get an empty",
+    "one on opening.",
+    "",
+    "Steps written before",
+    "opening aren't seen:",
+    "playing over one",
+    "turns it off.",
+    "",
+    "16 steps, the first",
+    "page only."
+   ]
+  }
+ ]
+}

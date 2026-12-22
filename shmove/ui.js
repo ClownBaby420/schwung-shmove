@@ -1,0 +1,444 @@
+/*
+ * SHMOVE v0.11.1 — plays a pad AND presses the next step button for you.
+ *
+ *   Pads           play + write to the next step; pads hit together = chord,
+ *                  a pad hit while another is still down = next step
+ *   Right          rest (skip a step); with pads held: tie (one step longer)
+ *   Left           back one step
+ *   Step button    Move's own (tap a step to remove it); writing goes on there
+ *   Delete         Move's own (deletes the clip); writing goes back to step 1
+ *   Track          Move's own; each track goes on at the step where you left it
+ *   Back           turn SHMOVE off: straight back to normal Move
+ *   Shift          Move's own, and shows Move's screen while held; after Shift + a
+ *                  step until the next pad, or until Shift is tapped again
+ *   Shift+step 13  Schwung's Tools menu, where Schwung allows it in a tool (turns SHMOVE off)
+ *
+ * Everything but the screen belongs to Move, lights included (Schwung's "co-run").
+ * Pads and steps go straight from the hardware to Move and dsp.so only listens
+ * to them, so SHMOVE adds nothing to the time between a pad and its sound. The
+ * step presses are made in dsp.so (src/shmove.c). This file sets that up, passes
+ * on the buttons dsp.so can't hear, and draws the screen.
+ *
+ * Move starts playing when a clip is created. So on opening, each track whose slot
+ * has no clip gets an empty one from dsp.so before anything is played; then switching
+ * tracks needs nothing. (After Delete, or on another empty slot, it's made there and
+ * then.) Move runs for a moment each time: if other clips or the metronome would be
+ * heard, its output is muted meanwhile.
+ */
+
+import * as os from 'os';
+import {
+    MidiCC, MoveBack, MovePlay, MoveRight, MoveLeft, MoveDelete, MoveShift
+} from '/data/UserData/schwung/shared/constants.mjs';
+import { announce } from '/data/UserData/schwung/shared/screen_reader.mjs';
+
+const VERSION = '0.11.1';
+const STEPS = 16;
+const POLL_MS = 40;
+const MODEL_MS = 100;
+const SOON_MS = 500;               /* look at the set this often, and so long, after Delete or Track */
+const SOON_EACH = 10;
+const OPEN_MS = 1600;              /* longest time spent getting ready on opening... */
+const EACH_MS = 600;               /* ...and more for each other track without a clip */
+const LOAD_MS = 5000;              /* longest wait for Schwung to load dsp.so */
+const RING_MS = 150;               /* what Move had started may ring this long after the stop */
+const MUTE_MS = 3000;
+const HOP_MS = 170;                /* the screen: one hop of the little guy */
+const DRAW_MS = 33;
+const IDLE_MS = 400;
+const LEAVE_MS = 500;              /* longest wait for the last presses to go out */
+/* While one of these is down a pad or step is a Move shortcut, not a note:
+ * Shift, Loop, Copy, Mute, Delete. Move gets them too, by button_passthrough. */
+const MODIFIERS = [49, 58, 60, 88, MoveDelete];
+/* Schwung's flags for "open this page now": a slot, Master FX, screen reader, settings, scenes. */
+const PAGES = 0x01 | 0x02 | 0x10 | 0x40 | 0x2000;
+const LOST = 400;                  /* turns of Schwung's loop without one for SHMOVE: about a second */
+const FEATURES = '/data/UserData/schwung/config/features.json';
+/* Schwung writes what it reads of Move's set to MODEL while MODEL_ON exists. It is
+ * the only way for a module to see whether the selected slot holds a clip. */
+const MODEL_ON = '/data/UserData/schwung/move_model_on';
+const MODEL = '/data/UserData/schwung/move_model.json';
+const MODEL_LOG = '/data/UserData/schwung/move_model.log';
+
+let supported = false, missing = 'init';      /* what this Schwung lacks */
+let armed = false;                 /* Schwung was asked to write MODEL */
+let loading = 0;                   /* Schwung loads dsp.so in the background, past init() */
+let opening = 0;                   /* getting ready: Move doesn't have the pads yet */
+let muted = 0, quietAt = 0;
+let told = {};                     /* what dsp.so was last told */
+let next = -1, empty = 0, busy = 0, stepHeld = 99, ready = 0, padDown = 0;
+let playing = 0, marks = 0, track = 9, shortcut = 0;      /* what it last said */
+const modsDown = new Set();
+let polledAt = 0, modelAt = 0, soonUntil = 0;
+let madeOn = -1;                   /* the track a clip was made on, until it has been seen there */
+let tour = null, home = -1, went = -1;        /* on opening: the tracks to get ready, the one to end on */
+let leaving = 0, left = false;
+let gestures = null;               /* Schwung's settings, to put back on leaving */
+let beyond = false;                /* a track past 4: Schwung doesn't tell dsp.so which one */
+let spoken = '', speakStep = false;           /* for the screen reader */
+let schwungFlags = null, flagsHere = null, turns = 0;     /* see watchPages() */
+
+function tell(key, v) { return host_module_set_param_blocking(key, String(v), 100); }
+/* Tried again on the next tick if it didn't get through. */
+function tellIfNew(key, v) { if (told[key] !== v && tell(key, v)) told[key] = v; }
+function forget(path) { try { os.remove(path); } catch (e) { /* not there: nothing to do */ } }
+
+/* In Session view and Set Overview (1, 3) the pads are clips and sets. */
+function padsAreNotes() {
+    const mode = typeof shadow_get_move_ui_mode === 'function' ? shadow_get_move_ui_mode() : 0;
+    return mode !== 1 && mode !== 3 && !beyond;
+}
+
+function poll() {
+    const s = String(host_module_get_param('state') || '').split(' ').map(Number);
+    if (s.length !== 10) return false;
+    if (s[8] !== track) {
+        soonUntil = Date.now() + SOON_MS; modelAt = 0;
+        if (moveScreen && !modsDown.size) showMove(false);
+    }
+    [next, empty, busy, stepHeld, ready, padDown, playing, marks, track, shortcut] = s;
+    return true;
+}
+
+function arm() {
+    if (armed || typeof host_write_file !== 'function') return;
+    armed = true;
+    forget(MODEL);                              /* an old one would be out of date */
+    host_write_file(MODEL_ON, '');
+}
+arm();                                          /* it takes Schwung up to a second */
+
+/* What Move has selected, or null when not known (yet). */
+function look() {
+    try {
+        /* a fader all the way down is written as -inf, which isn't JSON */
+        const m = JSON.parse(host_read_file(MODEL).replace(/-?\b(inf|nan)\b/g, 'null')), sel = m.selected_track;
+        if (m.valid) beyond = sel > 3;
+        if (!m.valid || !m.tracks[sel] || (track < 4 && sel !== track)) return null;      /* not up to date */
+        const none = m.tracks.map(t => +(t.playing_slot < 0 ? t.mode === 2 || !t.slots.length :
+            !t.slots.some(s => s.slot === t.playing_slot)));          /* a slot can be current and empty */
+        return {
+            track: sel,
+            noClip: none[sel],
+            four: none.length === 4,            /* with more, the Track buttons can mean others */
+            empties: none.reduce((bits, e, i) => bits | e << i, 0),
+            /* beats in the longest clip that plays: no note lasts longer */
+            loop: Math.ceil(Math.max(0, ...m.tracks.flatMap(t => t.slots.filter(s => s.slot === t.playing_slot && s.loop)
+                .map(s => { const [from, to] = s.loop_on ? s.loop : s.region; return to - from; })))) || 0,
+            heard: m.metronome !== 0 || m.tracks.some((o, i) => i !== sel && !none[i] && !(tour && tour.done.has(i))),
+            /* the last step; step 9 where the last one may be off the grid */
+            far: m.ts[0] === 4 && m.ts[1] === 4 && !m.step_triplet ? STEPS - 1 : 8
+        };
+    } catch (e) { return null; }
+}
+
+function mute(on) {
+    if (!!muted === on || typeof host_mute_move_audio !== 'function') return;
+    muted = on ? Date.now() : 0;
+    quietAt = 0;
+    host_mute_move_audio(on ? 1 : 0);
+}
+function watchMute(now) {
+    if (!muted) return;
+    if (tour && now - muted < MUTE_MS) return;
+    if (!busy && !quietAt) quietAt = now;
+    if (padDown || (quietAt && now - quietAt > RING_MS) || now - muted > MUTE_MS) mute(false);
+}
+
+function prepare(now, seen) {
+    if (!seen.noClip) madeOn = -1;
+    if (!seen.noClip || seen.track === madeOn || (muted && !tour)) return false;
+    poll();
+    if (playing || ready < (seen.heard && !opening ? 2 : 1)) return false;
+    if (seen.heard) mute(true);
+    tell('prep', seen.far);
+    madeOn = seen.track;
+    ready = 0; busy = 1; polledAt = now;
+    return true;
+}
+
+/* While a tool is open, Schwung still acts on Track and Menu: one press opens its
+ * own pages in place of the tool, or hides it. SHMOVE needs both buttons to be just
+ * Move's. Only the live settings are changed, not the saved ones, and not while Shift
+ * is down: so step 13 lights up and opens the Tools menu as it does everywhere else. */
+function quietGestures() {
+    if (gestures || typeof stay_in_shadow_set_shm !== 'function' || typeof shadow_ui_trigger_set_shm !== 'function') return;
+    gestures = [stay_in_shadow_get(), shadow_ui_trigger_get()];
+    try {
+        /* Better the saved ones, read as Schwung does: the live ones may be left over from a crash. */
+        const saved = JSON.parse(host_read_file(FEATURES)), mode = ['long_press', 'shift_vol', 'both'].indexOf(saved.shadow_ui_trigger);
+        gestures = [saved.stay_in_shadow !== false, mode >= 0 ? mode : saved.long_press_shadow === false ? 1 : 2];
+    } catch (e) { /* no such file: the live ones it is */ }
+    stay_in_shadow_set_shm(0);
+    trackIsMoves(true);
+}
+function trackIsMoves(on) {
+    if (gestures) shadow_ui_trigger_set_shm(on ? 1 : gestures[1]);      /* 1 = only together with Shift + volume */
+}
+function restoreGestures() {
+    if (!gestures) return;
+    stay_in_shadow_set_shm(gestures[0] ? 1 : 0);
+    trackIsMoves(false);
+    gestures = null;
+}
+
+/* Some shortcuts open a Schwung page on top of a tool without closing it. The tool then
+ * runs on with no screen and no Back button, and what it changed stays changed. Schwung
+ * asks for its page flags on every turn of its loop, also when a tool's own tick() is no
+ * longer called, so that is where SHMOVE turns itself off: before such a page opens, or
+ * when it finds it has been left out for a second. */
+function watchPages() {
+    if (flagsHere || typeof shadow_get_ui_flags !== 'function') return;
+    schwungFlags = shadow_get_ui_flags;
+    turns = 0;
+    flagsHere = function () {
+        const flags = schwungFlags();
+        try {
+            const lost = ++turns > LOST;
+            if (flags & PAGES || lost) {
+                /* Schwung may have put the tool away itself, without onUnload(). */
+                const st = keepMask ? shadow_corun_state() : null;
+                if (keepMask && (!st || st.target !== CORUN_TARGET_MOVE_NATIVE)) unload();
+                else {
+                    host_exit_module();
+                    if (lost && !(flags & PAGES)) shadow_request_exit();
+                }
+            }
+        } catch (e) { unwatchPages(); restoreGestures(); }
+        return flags;
+    };
+    globalThis.shadow_get_ui_flags = flagsHere;
+}
+function unwatchPages() {
+    if (flagsHere && globalThis.shadow_get_ui_flags === flagsHere) globalThis.shadow_get_ui_flags = schwungFlags;
+    flagsHere = null;
+}
+
+function leave() {
+    leaving = Date.now();
+    announce('SHMOVE off');
+    if (supported) tell('on', 0);
+}
+
+globalThis.init = function () {
+    told = {}; modsDown.clear();
+    next = -1; empty = 0; busy = 0; stepHeld = 99; ready = 0; padDown = 0;
+    playing = 0; marks = 0; track = 9; keepMask = 0; moveScreen = false; trouble = ''; shortcut = 0; drawnAt = 0; hopAt = 0; at = 0; from = 0;
+    muted = 0; quietAt = 0; soonUntil = 0; madeOn = -1; tour = null; home = -1; went = -1;
+    beyond = false; spoken = ''; speakStep = false;
+    polledAt = 0; modelAt = 0; leaving = 0; left = false;
+    missing = typeof shadow_corun_begin_cede !== 'function' ? 'corun_begin_cede' :
+        typeof shadow_corun_set_led_cede_mask !== 'function' ? 'corun_led_mask' :
+        typeof host_module_set_param_blocking !== 'function' ? 'set_param_blocking' : '';
+    supported = !missing;
+    watchPages();
+    if (!supported) return;
+    arm();
+    quietGestures();
+    loading = Date.now();
+    opening = 0;
+};
+
+function share() {
+    opening = 0;
+    /* Move gets everything but these. The ones it also needs are passed through. */
+    const all = CORUN_GRP_OLED | CORUN_GRP_PADS | CORUN_GRP_STEPS | CORUN_GRP_JOG |
+        CORUN_GRP_TRACK_BUTTONS | CORUN_GRP_KNOBS | CORUN_GRP_MASTER | CORUN_GRP_SHIFT |
+        CORUN_GRP_BACK | CORUN_GRP_MENU | CORUN_GRP_TOUCH | CORUN_GRP_MUTE |
+        CORUN_GRP_TRANSPORT | CORUN_GRP_EDIT | CORUN_GRP_NAV;
+    const keep = CORUN_GRP_NAV_LEFT | CORUN_GRP_NAV_RIGHT | CORUN_GRP_BACK | CORUN_GRP_PLAY |
+        CORUN_GRP_SHIFT | CORUN_GRP_LOOP | CORUN_GRP_COPY | CORUN_GRP_MUTE | CORUN_GRP_DELETE;
+    shadow_corun_begin_cede(CORUN_TARGET_MOVE_NATIVE, 0, all & ~keep, CORUN_F_OWN_BACK);
+    shadow_corun_set_led_cede_mask(all);        /* every light is Move's */
+    const st = shadow_corun_state();
+    keepMask = st ? st.keep_mask : 0;
+    showMove(false);
+    tellIfNew('on', 1);
+}
+
+/* What the screen says, for the screen reader. Not the steps you play: only where you
+ * are after a track change or an arrow. */
+function speak(text) {
+    const status = !padsAreNotes() ? 'Paused' : next >= STEPS ? 'All steps full' : '';
+    const now = text || (track < 4 ? 'Track ' + (track + 1) : 'Ready') + (status ? ', ' + status : '');
+    if (now === spoken && !speakStep) return;
+    const first = !text && !spoken.startsWith('Track') && !spoken.startsWith('Ready');
+    const arrow = speakStep && !first;
+    spoken = now;
+    speakStep = false;
+    if (typeof tts_get_enabled === 'function' && !tts_get_enabled()) return;
+    announce(text || (first ? 'SHMOVE on. ' + (trouble ? trouble + '. ' : '') : '') +
+        (arrow ? 'Step ' + (Math.min(next, STEPS - 1) + 1) : now + (status ? '' : ', step ' + (next + 1))));
+}
+
+function say(a, b) {
+    speak(a + (b ? ', ' + b : ''));
+    clear_screen();
+    print(2, 4, 'SHMOVE ' + VERSION, 1);
+    print(2, 24, a, 1);
+    if (b) print(2, 36, b, 1);
+}
+
+/* ---------- the screen ---------- */
+/* Rows of pixels, leftmost bit first. */
+const TITLE = [                                 /* S H M O V E, 5 x 7 */
+    [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E], [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+    [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04], [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]];
+const GUY = [0x1FC, 0x3FE, 0x376, 0x376, 0x3FE, 0x306, 0x3FE, 0x1FC];           /* 11 wide */
+const LEGS = [[0x18C, 0x306], [0x0D8, 0x0D8], [0x306, 0x603]];                  /* stand, step, jump */
+const NOTE = [0x06, 0x05, 0x04, 0x0C, 0x1C, 0x18];                              /* 5 wide */
+const GROUND = 45;
+
+let keepMask = 0;                  /* the co-run mask, needed to swap screens */
+let moveScreen = false;            /* Move's screen instead of this one */
+let trouble = '';                  /* opening didn't go as planned: shown instead of the help line */
+let drawnAt = 0, hopAt = 0, at = 0, from = 0;
+
+function showMove(on) {
+    moveScreen = on;
+    drawnAt = 0;
+    if (typeof shadow_corun_overlay === 'function') shadow_corun_overlay(on ? 0 : 1, keepMask);
+}
+
+function sprite(rows, width, x, y, size) {
+    rows.forEach((bits, r) => {
+        for (let c = 0; c < width; c++) if (bits >> (width - 1 - c) & 1) fill_rect(x + c * size, y + r * size, size, size, 1);
+    });
+}
+
+/* A little guy on the sixteen steps. He stands where the next note goes; steps
+ * written since SHMOVE was opened are solid. */
+function draw(now) {
+    if (next >= 0 && next !== at) { from = at; at = next; hopAt = now; }
+    const hop = Math.min(1, (now - hopAt) / HOP_MS), hopping = hop < 1;
+    if (moveScreen || now - drawnAt < (hopping || now - hopAt < HOP_MS + DRAW_MS ? DRAW_MS : IDLE_MS)) return;
+    drawnAt = now;
+    clear_screen();
+    TITLE.forEach((rows, i) => sprite(rows, 5, 1 + i * 12, 1, 2));
+    const status = opening || loading ? 'LOADING' : !padsAreNotes() ? 'PAUSED' : at >= STEPS ? 'FULL' : 'STEP ' + (at + 1);
+    if (track < 4) print(80, 0, 'TRACK ' + (track + 1), 1);
+    print(80, track < 4 ? 9 : 5, status, 1);
+    for (let i = 0; i < STEPS; i++) {
+        if (marks >> i & 1) fill_rect(i * 8, GROUND, 7, 7, 1); else draw_rect(i * 8, GROUND, 7, 7, 1);
+    }
+    const spot = k => Math.min(k, STEPS - 1) * 8 - 2;
+    const x = Math.max(0, Math.min(117, Math.round(spot(from) + (spot(at) - spot(from)) * hop)));
+    const y = GROUND - 11 - Math.round(Math.sin(hop * Math.PI) * 10);
+    sprite(GUY, 11, x, y, 1);
+    sprite(LEGS[hopping ? 2 : Math.floor(now / IDLE_MS) % 2], 11, x, y + 8, 1);
+    if (hopping && at > from && marks >> from & 1) sprite(NOTE, 5, from * 8 + 1, GROUND - 8 - Math.round(hop * 14), 1);
+    print(1, 55, trouble || 'BACK:exit  SHIFT:Move', 1);
+}
+
+/* On opening the clips are made before Move gets the pads, so no pad can be early. */
+function open(now) {
+    const seen = look();
+    if (beyond) { share(); return; }
+    if (now - opening > OPEN_MS + (tour ? tour.done.size * EACH_MS : 0)) {
+        trouble = seen ? 'no answer from Move' : "can't see the clip";
+        if (home >= 0 && track !== home) tell('track', home);
+        tour = null;
+        share();
+        return;
+    }
+    if (!seen || busy || (muted && !tour)) return;
+    if (!tour) {
+        if (home < 0 && !playing && padsAreNotes()) { home = seen.track; tour = { done: new Set() }; }
+        else { share(); return; }
+    }
+    if (seen.noClip && !tour.done.has(seen.track)) {
+        if (prepare(now, seen)) tour.done.add(seen.track);
+        return;
+    }
+    const go = [0, 1, 2, 3].find(t => seen.four && seen.empties >> t & 1 && !tour.done.has(t));
+    if (go !== undefined || seen.track !== home) {
+        const to = go !== undefined ? go : home;
+        if (went !== to && tell('track', to)) went = to;
+        return;
+    }
+    tour = null;                                /* all done: once the sound is back on, share() */
+}
+
+globalThis.tick = function () {
+    const now = Date.now();
+    turns = 0;
+    if (!supported && !leaving) { say('Schwung is missing', missing); return; }
+    if (loading && !leaving) {
+        if (!poll()) {
+            if (now - loading > LOAD_MS) say("dsp.so didn't load", 'install again');
+            else draw(now);
+            return;
+        }
+        loading = 0;
+        opening = now;
+    }
+    if (supported && now - polledAt >= (muted || opening ? 0 : now < soonUntil ? SOON_EACH : POLL_MS)) { polledAt = now; poll(); }
+    watchMute(now);
+    if (leaving) {
+        if (left || (supported && now - leaving < LEAVE_MS && (busy || polledAt <= leaving))) return;
+        left = true;
+        host_exit_module();                     /* ends in Schwung's Tools menu... */
+        if (typeof shadow_request_exit === 'function') shadow_request_exit();     /* ...so go on to Move */
+        return;
+    }
+    /* Shift + Track hides Schwung, whatever is open in it. */
+    if (typeof shadow_get_display_mode === 'function' && shadow_get_display_mode() === 0) { leave(); return; }
+    tellIfNew('notes', +padsAreNotes());
+    tellIfNew('mods', +(modsDown.size > 0));
+    if (moveScreen && padDown && !modsDown.size) showMove(false);
+    draw(now);
+    if (opening) { open(now); return; }
+    speak();
+    tellIfNew('on', 1);
+    if (now - modelAt >= (now < soonUntil ? SOON_EACH : MODEL_MS)) {
+        modelAt = now;
+        const seen = look();
+        if (seen) { tellIfNew('empties', seen.empties); tellIfNew('loop', seen.loop); }
+        if (seen && !busy && !prepare(now, seen) && seen.noClip !== empty) tell('empty', seen.track * 2 + seen.noClip);
+    }
+};
+
+globalThis.onMidiMessageInternal = function (data) {
+    if (!data || leaving || (data[0] & 0xF0) !== MidiCC) return;
+    const cc = data[1], down = data[2] > 0;
+    if (cc === MoveBack) {
+        if (down) leave();
+        return;
+    }
+    if (!supported) return;
+    if (cc === MoveLeft || cc === MoveRight) {
+        tell(cc === MoveLeft ? 'left' : 'right', +down);
+        if (down && !modsDown.size) { poll(); speakStep = true; }
+    }
+    else if (cc === MovePlay) { if (down) tell('play', 1); }
+    else if (MODIFIERS.includes(cc)) {
+        if (down) modsDown.add(cc); else modsDown.delete(cc);
+        if (cc === MoveShift) {
+            trackIsMoves(!down);
+            if (down && !opening && !loading) showMove(true);
+            else if (moveScreen) { poll(); if (!shortcut) showMove(false); }
+        }
+        if (cc === MoveDelete) { tell('delete', +down); if (!down) soonUntil = Date.now() + SOON_MS; }
+        tellIfNew('mods', +(modsDown.size > 0));
+    }
+};
+
+globalThis.onMidiMessageExternal = function () {};
+
+function unload() {
+    unwatchPages();
+    restoreGestures();
+    if (!supported) return;
+    /* Closed from outside in the middle of a press: let go of it for dsp.so. */
+    if (!left) {
+        tell('on', 0);
+        poll();
+        if (stepHeld < STEPS) move_midi_inject_to_move([0x08, 0x80, 16 + stepHeld, 0]);
+    }
+    mute(false);
+    armed = false;
+    forget(MODEL_ON);
+    forget(MODEL_LOG);
+}
+globalThis.onUnload = unload;

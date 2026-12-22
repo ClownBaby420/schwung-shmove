@@ -1,0 +1,21 @@
+{
+  "id": "shmove",
+  "name": "SHMOVE",
+  "abbrev": "SHM",
+  "version": "0.11.1",
+  "description": "Play a pad and it's written to the next step of Move's own sequencer. Everything else on Move keeps working.",
+  "author": "clownbaby",
+  "component_type": "tool",
+  "api_version": 2,
+  "min_host_version": "1.9.4",
+  "ui": "ui.js",
+  "dsp": "dsp.so",
+  "tool_config": {
+    "interactive": true,
+    "skip_file_browser": true
+  },
+  "capabilities": {
+    "skip_led_clear": true,
+    "button_passthrough": [49, 58, 60, 85, 88, 119]
+  }
+}
