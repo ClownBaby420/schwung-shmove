@@ -45,7 +45,7 @@ On a drum track, one press of a step button only writes or removes the drum you 
 
 ## Good to know
 
-- **256 steps**, on tracks 1 to 4. A longer note can't reach past the page (the 16 step buttons) it starts on. To leave a whole bar empty, make the clip longer on Move first.
+- **256 steps**, on tracks 1 to 4. Holding pads and pressing Right stops a note at the end of its page (the 16 step buttons). To make it longer than that, hold its step and turn the wheel. To leave a whole bar empty, make the clip longer on Move first.
 - **Opening.** Tracks without a clip get an empty one when SHMOVE opens, so that Move doesn't start playing at your first note. This takes up to about 2 seconds, or longer in a new set if Move is slow to respond.
 - **Longer notes.** Move only makes a note longer if its step is held for a moment. SHMOVE does that as soon as you pause for a quarter of a second, so the note gets its length a little later than you play it.
 - **Older steps.** SHMOVE sees steps that were there before you opened it by Move's step lights. Playing over one replaces it. On a drum track the drum is added, and stays if it was there already. If you play faster than Move can light a new page, the first notes on that page can miss.
